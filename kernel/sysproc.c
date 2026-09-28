@@ -57,6 +57,12 @@ sys_exec(void)
 }
 
 uint64
+sys_execve(void)
+{
+  return sys_exec();
+}
+
+uint64
 sys_exit(void)
 {
   int n;
@@ -73,9 +79,24 @@ sys_getpid(void)
 }
 
 uint64
+sys_getppid(void)
+{
+  return myproc()->parent->pid;
+}
+
+uint64
 sys_fork(void)
 {
   return fork();
+}
+
+uint64
+sys_clone(void)
+{
+  uint64 stack;
+  if(argaddr(1, &stack) < 0)
+    return -1;
+  return clone(stack);
 }
 
 uint64
@@ -85,6 +106,16 @@ sys_wait(void)
   if(argaddr(0, &p) < 0)
     return -1;
   return wait(p);
+}
+
+uint64
+sys_wait4(void)
+{
+  int pid;
+  uint64 addr;
+  if(argint(0, &pid) < 0 || argaddr(1, &addr) < 0)
+    return -1;
+  return wait4(pid, addr);
 }
 
 uint64
@@ -121,6 +152,58 @@ sys_sleep(void)
   release(&tickslock);
   return 0;
 }
+
+
+struct timeval{
+  uint64 sec;
+  uint64 usec;
+};
+
+#define CLOCK_FREQ 12500000
+uint64
+sys_gettimeofday(void)
+{
+  uint64 addr;
+  struct timeval tv;
+  uint64 t;
+
+  if(argaddr(0, &addr) < 0)
+    return -1;
+  t = r_time();
+  tv.sec = t / CLOCK_FREQ;
+  tv.usec = t % CLOCK_FREQ * 1000000 / CLOCK_FREQ;
+  if(copyout2(addr, (char *)&tv, sizeof(tv)) < 0)
+    return -1;
+  return 0;
+}
+
+uint64
+sys_nanosleep(void)
+{
+  uint64 addr;
+  struct timeval req;
+  uint64 start, need;
+
+  if(argaddr(0, &addr) < 0)
+    return -1;
+  if(copyin2((char*) &req, addr, sizeof(req)) < 0)
+    return -1;
+
+  need = req.sec * CLOCK_FREQ + req.usec * CLOCK_FREQ / 1000000;
+  start = r_time();
+  acquire(&tickslock);
+  while(r_time() - start < need){
+    if(myproc()->killed){
+      release(&tickslock);
+      return -1;
+    }
+    sleep(&ticks, &tickslock);
+  }
+  release(&tickslock);
+  return 0;
+}
+
+
 
 uint64
 sys_kill(void)
@@ -217,5 +300,12 @@ sys_uname(void)
 
   if (copyout2(addr, (char *)&u, sizeof(u)) < 0)
     return -1;
+  return 0;
+}
+
+uint64
+sys_yield(void)
+{
+  yield();
   return 0;
 }

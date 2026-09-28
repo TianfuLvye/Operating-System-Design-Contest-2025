@@ -20,8 +20,10 @@ main(void)
   dev(O_RDWR, CONSOLE, 0);
   dup(0);  // stdout
   dup(0);  // stderr
-  static char *tests[] = {"getcwd", "write", "getpid", "times", "uname"};
-  for(int i = 0; i < 5; i++){
+  static char *tests[] = {"getcwd", "write", "getpid", "times", "uname",
+    "wait", "clone", "fork", "execve", "getppid",
+  "exit", "yield", "waitpid", "gettimeofday", "sleep"};
+  for(int i = 0; i < 15; i++){
     printf("init: starting %s\n", tests[i]);
     pid = fork();
     if(pid < 0){
