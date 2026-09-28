@@ -251,8 +251,9 @@ clean:
 	$U/usys.S \
 	$(UPROGS)
 
-all:
-	@make build
+all: build
+	cp $(RUSTSBI) sbi-qemu
+	cp $T/kernel kernel-qemu
 
 dump_initcode: all
 	$(CC) -Os -ffreestanding -fno-common -nostdlib -mno-relax -I. -Ikernel -S $U/init.c -o $U/init.S
