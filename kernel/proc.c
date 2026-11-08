@@ -164,7 +164,20 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  memset(p->vmas, 0, sizeof(p->vmas));
+  p->mmap_next = 0;
   return p;
+}
+
+void
+vmaunmap(struct proc *p, pagetable_t pagetable)
+{
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid){
+      vmunmap(pagetable, p->vmas[i].start, p->vmas[i].npages, 1);
+      p->vmas[i].valid = 0;
+    }
+  }
 }
 
 // free a proc structure and the data hanging from it,
@@ -180,8 +193,10 @@ freeproc(struct proc *p)
     kvmfree(p->kpagetable, 1);
   }
   p->kpagetable = 0;
-  if(p->pagetable)
+  if(p->pagetable){
+    vmaunmap(p, p->pagetable);
     proc_freepagetable(p->pagetable, p->sz);
+  }
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;

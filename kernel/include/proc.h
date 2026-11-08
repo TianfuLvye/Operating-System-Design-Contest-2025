@@ -41,6 +41,15 @@ extern struct cpu cpus[NCPU];
 
 enum procstate { UNUSED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+#define NVMA 16
+#define MMAPBASE 0x40000000L
+
+struct vma{
+  int valid;
+  uint64 start;
+  int npages;
+};
+
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -64,6 +73,9 @@ struct proc {
   struct dirent *cwd;          // Current directory
   char name[16];               // Process name (debugging)
   int tmask;                    // trace mask
+
+  struct vma vmas[NVMA];
+  uint64 mmap_next;
 };
 
 void            reg_info(void);
@@ -93,5 +105,6 @@ uint64          procnum(void);
 void            test_proc_init(int);
 int             clone(uint64);
 int             wait4(int, uint64);
+void            vmaunmap(struct proc*, pagetable_t);
 
 #endif

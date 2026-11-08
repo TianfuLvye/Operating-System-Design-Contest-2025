@@ -20,6 +20,7 @@
 #include "include/string.h"
 #include "include/printf.h"
 #include "include/vm.h"
+#include "include/kalloc.h"
 
 
 // Fetch the nth word-sized system call argument as a file descriptor
@@ -121,6 +122,49 @@ sys_fstat(void)
   return filestat(f, st);
 }
 
+struct kstat{
+  uint64 st_dev;
+  uint64 st_ino;
+  uint32 st_mode;
+  uint32 st_nlink;
+  uint32 st_uid;
+  uint32 st_gid;
+  uint64 st_rdev;
+  unsigned long __pad;
+  long st_size;
+  uint32 st_blksize;
+  int __pad2;
+  uint64 st_blocks;
+  long st_atime_sec;
+  long st_atime_nsec;
+  long st_mtime_sec;
+  long st_mtime_nsec;
+  long st_ctime_sec;
+  long st_ctime_nsec;
+  unsigned __unused[2];
+};
+
+uint64
+sys_fstat_linux(void)
+{
+  struct file *f;
+  uint64 addr;
+  struct kstat kst;
+  if(argfd(0, 0, &f) < 0 || argaddr(1, &addr) < 0)
+    return -1;
+  if(f->type != FD_ENTRY)
+    return -1;
+
+  memset(&kst, 0, sizeof(kst));
+  elock(f->ep);
+  kst.st_size = f->ep->file_size;
+  eunlock(f->ep);
+
+  if(copyout2(addr, (char*) &kst, sizeof(kst)) < 0)
+    return -1;
+  return 0;
+}
+
 static struct dirent*
 create(char *path, short type, int mode)
 {
@@ -209,6 +253,60 @@ sys_open(void)
 
   eunlock(ep);
 
+  return fd;
+}
+
+uint64
+sys_openat(void)
+{
+  char path[FAT32_MAX_PATH];
+  int fd, omode, dirfd;
+  struct file *f;
+  struct dirent *ep;
+
+  if(argint(0, &dirfd) < 0 || argstr(1, path, FAT32_MAX_PATH) < 0 || argint(2, &omode) < 0)
+    return -1;
+
+  if(omode & 0x40)
+    omode |= O_CREATE;
+
+  if(omode & O_CREATE){
+    ep = create(path, T_FILE, omode);
+    if(ep == NULL){
+      return -1;
+    }
+  } else {
+    if((ep = ename(path)) == NULL){
+      return -1;
+    }
+    elock(ep);
+    if((ep->attribute & ATTR_DIRECTORY) && omode != O_RDONLY){
+      eunlock(ep);
+      eput(ep);
+      return -1;
+    }
+  }
+
+  if((f = filealloc()) == NULL || (fd = fdalloc(f)) < 0){
+    if (f) {
+      fileclose(f);
+    }
+    eunlock(ep);
+    eput(ep);
+    return -1;
+  }
+
+  if(!(ep->attribute & ATTR_DIRECTORY) && (omode & O_TRUNC)){
+    etrunc(ep);
+  }
+
+  f->type = FD_ENTRY;
+  f->off = (omode & O_APPEND) ? ep->file_size : 0;
+  f->ep = ep;
+  f->readable = !(omode & O_WRONLY);
+  f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+
+  eunlock(ep);
   return fd;
 }
 
@@ -494,5 +592,105 @@ fail:
     eput(pdst);
   if (src)
     eput(src);
+  return -1;
+}
+
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr, len, offset;
+  int prot, flags, fd, npages, slot, perm;
+  struct file* f;
+  struct proc* p = myproc();
+
+  if(argaddr(0, &addr) < 0 || argaddr(1, &len) < 0 || argint(2, &prot) < 0 || argint(3, &flags) < 0 || argfd(4, &fd, &f) < 0 || argaddr(5, &offset) < 0)
+    return -1;
+  if(len == 0 || f->type != FD_ENTRY)
+    return -1;
+
+  slot = -1;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid == 0){
+      slot = i;
+      break;
+    }
+  }
+  if(slot < 0)
+    return -1;
+  npages = (len + PGSIZE - 1) / PGSIZE;
+  if(p->mmap_next == 0)
+    p->mmap_next = MMAPBASE;
+  addr = p->mmap_next;
+
+  perm = PTE_U;
+  if(prot & 0x1)
+    perm |= PTE_R;
+  if(prot & 0x2)
+    perm |= PTE_W;
+  if(prot & 0x4)
+    perm |= PTE_X;
+
+  elock(f->ep);
+  for(int i = 0; i < npages; i++){
+    char *mem = kalloc();
+    uint n;
+    if(mem == 0){
+      eunlock(f->ep);
+      if(i > 0)
+        vmunmap(p->pagetable, addr, i, 1);
+      return -1;
+    }
+    memset(mem, 0, PGSIZE);
+    n = len - i * PGSIZE;
+    if(n > PGSIZE)
+      n = PGSIZE;
+    if(n > 0)
+      eread(f->ep, 0, (uint64)mem, offset + i * PGSIZE, n);
+    if(mappages(p->pagetable, addr + i * PGSIZE, PGSIZE, (uint64)mem, perm) != 0){
+      kfree(mem);
+      eunlock(f->ep);
+      if(i > 0){
+        vmunmap(p->kpagetable, addr, i, 0);
+        vmunmap(p->pagetable, addr, i, 1);
+      }
+      return -1;
+    }
+    if(mappages(p->kpagetable, addr + i * PGSIZE, PGSIZE, (uint64)mem, perm & ~PTE_U) != 0){
+      vmunmap(p->pagetable, addr + i * PGSIZE, 1, 1);
+      eunlock(f->ep);
+      if(i > 0){
+        vmunmap(p->kpagetable, addr, i, 0);
+        vmunmap(p->pagetable, addr, i, 1);
+      }
+      return -1;
+    }
+  }
+  eunlock(f->ep);
+
+  p->mmap_next = addr + (uint64)npages * PGSIZE;
+  p->vmas[slot].valid = 1;
+  p->vmas[slot].start = addr;
+  p->vmas[slot].npages = npages;
+  return addr;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr, len;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0 || argaddr(1, &len) < 0)
+    return -1;
+
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].valid && p->vmas[i].start == addr){
+      vmunmap(p->kpagetable, addr, p->vmas[i].npages, 0);
+      vmunmap(p->pagetable, addr, p->vmas[i].npages, 1);
+      p->vmas[i].valid = 0;
+      return 0;
+    }
+  }
   return -1;
 }

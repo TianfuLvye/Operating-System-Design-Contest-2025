@@ -133,6 +133,26 @@ sys_sbrk(void)
 }
 
 uint64
+sys_brk(void)
+{
+  uint64 addr;
+  struct proc *p = myproc();
+  int n;
+
+  if(argaddr(0, &addr) < 0)
+    return -1;
+  if(addr == 0)
+    return p->sz;
+  if(addr > p->sz)
+    n = addr - p->sz;
+  else
+    n = -(int)(p->sz - addr);
+  if(growproc(n) < 0)
+    return -1;
+  return p->sz;
+}
+
+uint64
 sys_sleep(void)
 {
   int n;

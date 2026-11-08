@@ -121,6 +121,8 @@ extern uint64 sys_rename(void);
 extern uint64 sys_shutdown(void);
 extern uint64 sys_times(void);
 extern uint64 sys_uname(void);
+
+// part 2
 extern uint64 sys_clone(void);
 extern uint64 sys_execve(void);
 extern uint64 sys_wait4(void);
@@ -128,6 +130,13 @@ extern uint64 sys_getppid(void);
 extern uint64 sys_yield(void);
 extern uint64 sys_gettimeofday(void);
 extern uint64 sys_nanosleep(void);
+
+// part 3
+extern uint64 sys_openat(void);
+extern uint64 sys_fstat_linux(void);
+extern uint64 sys_brk(void);
+extern uint64 sys_mmap(void);
+extern uint64 sys_munmap(void);
 
 static uint64 (*syscalls[])(void) = {
   [SYS_fork]            sys_fork,
@@ -166,6 +175,11 @@ static uint64 (*syscalls[])(void) = {
   [SYS_sched_yield]     sys_yield,
   [SYS_gettimeofday]    sys_gettimeofday,
   [SYS_nanosleep]       sys_nanosleep,
+  [SYS_openat]          sys_openat,
+  [SYS_fstat_linux]     sys_fstat_linux,
+  [SYS_brk]             sys_brk,
+  [SYS_munmap]          sys_munmap,
+  [SYS_mmap]            sys_mmap,
 };
 
 static char *sysnames[] = {
@@ -205,6 +219,11 @@ static char *sysnames[] = {
   [SYS_sched_yield]     "yield",
   [SYS_gettimeofday]    "gettimeofday",
   [SYS_nanosleep]       "nanosleep",
+  [SYS_openat]          "openat",
+  [SYS_fstat_linux]     "fstat_linux",
+  [SYS_brk]             "brk",
+  [SYS_munmap]          "munmap",
+  [SYS_mmap]            "mmap",
 };
 
 void

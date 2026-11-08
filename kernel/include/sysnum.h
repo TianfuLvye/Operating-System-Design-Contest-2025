@@ -22,7 +22,7 @@
 #define SYS_trace       18
 #define SYS_sysinfo     19
 #define SYS_mkdir       20
-#define SYS_close       21
+#define SYS_close       57
 #define SYS_test_proc   22
 #define SYS_dev         23
 #define SYS_readdir     24
@@ -40,5 +40,12 @@
 #define SYS_clone        220
 #define SYS_execve       221
 #define SYS_wait4        260
+
+// part 3
+#define SYS_openat       56
+#define SYS_fstat_linux  80
+#define SYS_brk          214
+#define SYS_munmap       215
+#define SYS_mmap         222
 
 #endif

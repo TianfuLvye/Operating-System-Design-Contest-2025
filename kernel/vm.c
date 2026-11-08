@@ -478,13 +478,28 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
   return 0;
 }
 
+static int
+mapped_vma(uint64 va, uint64 len)
+{
+  struct proc *p = myproc();
+  for(int i = 0; i < NVMA; i++){
+    uint64 start, end;
+    if(p->vmas[i].valid == 0)
+      continue;
+    start = p->vmas[i].start;
+    end = start + (uint64)p->vmas[i].npages * PGSIZE;
+    if(va >= start && va + len <= end)
+      return 1;
+  }
+  return 0;
+}
+
 int
 copyin2(char *dst, uint64 srcva, uint64 len)
 {
   uint64 sz = myproc()->sz;
-  if (srcva + len > sz || srcva >= sz) {
+  if ((srcva + len > sz || srcva >= sz) && mapped_vma(srcva, len) == 0)
     return -1;
-  }
   memmove(dst, (void *)srcva, len);
   return 0;
 }
