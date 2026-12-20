@@ -45,7 +45,7 @@ int exec(char *path, char **argv)
 {
   char *s, *last;
   int i, off;
-  uint64 argc, sz = 0, sp, ustack[MAXARG+1], stackbase;
+  uint64 argc, sz = 0, sp, ustack[MAXARG+2], stackbase;
   struct elfhdr elf;
   struct dirent *ep;
   struct proghdr ph;
@@ -126,22 +126,22 @@ int exec(char *path, char **argv)
       goto bad;
     if(copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1) < 0)
       goto bad;
-    ustack[argc] = sp;
+    ustack[argc + 1] = sp;
   }
-  ustack[argc] = 0;
-
-  // push the array of argv[] pointers.
-  sp -= (argc+1) * sizeof(uint64);
+  // 首项保存参数数量，随后保存参数地址和结束标记。
+  ustack[0] = argc;
+  ustack[argc + 1] = 0;
+  
+  sp -= (argc + 2) * sizeof(uint64);
   sp -= sp % 16;
   if(sp < stackbase)
     goto bad;
-  if(copyout(pagetable, sp, (char *)ustack, (argc+1)*sizeof(uint64)) < 0)
+  if(copyout(pagetable, sp, (char *)ustack,
+             (argc + 2) * sizeof(uint64)) < 0)
     goto bad;
-
-  // arguments to user main(argc, argv)
-  // argc is returned via the system call return
-  // value, which goes in a0.
-  p->trapframe->a1 = sp;
+  
+  // 项目自带程序通过 a1 接收参数数组地址。
+  p->trapframe->a1 = sp + sizeof(uint64);
 
   // Save program name for debugging.
   for(last=s=path; *s; s++)

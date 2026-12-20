@@ -6,7 +6,6 @@
 #include "kernel/include/fcntl.h"
 #include "xv6-user/user.h"
 
-char *argv[] = { "sh", 0 };
 
 int
 main(void)
@@ -22,8 +21,11 @@ main(void)
   dup(0);  // stderr
   static char *tests[] = {"getcwd", "write", "getpid", "times", "uname",
     "wait", "clone", "fork", "execve", "getppid",
-  "exit", "yield", "waitpid", "gettimeofday", "sleep"};
-  for(int i = 0; i < 15; i++){
+    "exit", "yield", "waitpid", "gettimeofday", "sleep",
+    "brk", "mmap", "munmap",
+    "dup", "dup2", "pipe", "open", "openat", "close", "getdents",
+    "read", "mkdir_", "chdir", "unlink", "mount", "umount", "fstat"};
+  for(int i = 0; i < NELEM(tests); i++){
     printf("init: starting %s\n", tests[i]);
     pid = fork();
     if(pid < 0){
@@ -31,7 +33,12 @@ main(void)
       exit(1);
     }
     if(pid == 0){
-      exec(tests[i], argv);
+      char *test_argv[] = {tests[i], 0, 0};
+      if(strcmp(tests[i], "mount") == 0 ||
+         strcmp(tests[i], "umount") == 0){
+        test_argv[1] = "/dev/vda";
+      }
+      exec(tests[i], test_argv);
       printf("init: exec %s failed\n", tests[i]);
       exit(1);
     }

@@ -107,6 +107,9 @@ $T/kernel: $(OBJS) $(linker) $U/initcode
   
 build: $T/kernel userprogs
 
+# 内核中的启动程序随 init.c 及其依赖更新。
+$K/proc.o: $K/include/initcode.h
+
 # Compile RustSBI
 RUSTSBI:
 ifeq ($(platform), k210)
@@ -171,7 +174,7 @@ _%: %.o $(ULIB)
 $U/usys.S : $U/usys.pl
 	@perl $U/usys.pl > $U/usys.S
 
-$U/usys.o : $U/usys.S
+$U/usys.o : $U/usys.S $K/include/sysnum.h
 	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
 
 $U/_forktest: $U/forktest.o $(ULIB)
@@ -255,19 +258,27 @@ all: build
 	cp $(RUSTSBI) sbi-qemu
 	cp $T/kernel kernel-qemu
 
-dump_initcode: all
-	$(CC) -Os -ffreestanding -fno-common -nostdlib -mno-relax -I. -Ikernel -S $U/init.c -o $U/init.S
-	$(CC) -Os -s -fno-unroll-loops -fmerge-all-constants -ffreestanding -fno-common -nostdlib -mno-relax -I. -Ikernel -c $U/init.c -o $U/init.o
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_init $U/init.o $U/usys.o $U/printf.o
-	$(OBJCOPY) -S -O binary $U/_init oo
-	$(OBJDUMP) -S $U/_init > $U/init.asm
-	od -v -t x1 -An oo | sed -E 's/ (.{2})/0x\1,/g' > kernel/include/initcode.h
-	rm oo
+# 内嵌启动程序使用独立产物，保存在已忽略的 target 目录。
+$T/initcode.o: $U/init.c Makefile
+	mkdir -p $T
+	$(CC) $(CFLAGS) -Os -fomit-frame-pointer -fno-unroll-loops -fmerge-all-constants -Ikernel -c $U/init.c -o $@
 
-.PHONY: once
+$T/initcode.out: $T/initcode.o $U/usys.o $U/printf.o $U/ulib.o Makefile
+	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $@ $T/initcode.o $U/usys.o $U/printf.o $U/ulib.o
+
+$T/initcode.bin: $T/initcode.out
+	$(OBJCOPY) -S -O binary $< $@
+
+$K/include/initcode.h: $T/initcode.bin Makefile
+	od -v -t x1 -An $< > $T/initcode.hex
+	sed -E 's/ (.{2})/0x\1,/g' $T/initcode.hex > $@
+
+dump_initcode: $K/include/initcode.h
+
+.PHONY: all build userprogs dump_initcode once
 once:
-	$(MAKE) build
-	$(MAKE) dump_initcode
+	$(MAKE) all
 	$(MAKE) fs
-	$(MAKE) clean
 	$(MAKE) run
+
+-include $(wildcard $K/*.d $U/*.d $T/*.d)

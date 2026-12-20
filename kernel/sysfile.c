@@ -22,6 +22,23 @@
 #include "include/vm.h"
 #include "include/kalloc.h"
 
+#define AT_FDCWD       (-100)
+#define AT_REMOVEDIR   0x200
+#define L_O_ACCMODE    0x3
+#define L_O_CREAT      0x40
+#define L_O_EXCL       0x80
+#define L_O_TRUNC      0x200
+#define L_O_DIRECTORY  0x10000
+// 实验用户库使用的目录标志。
+#define U_O_DIRECTORY  0x0200000
+
+struct linux_dirent64 {
+  uint64 d_ino;
+  long d_off;
+  ushort d_reclen;
+  uchar d_type;
+  char d_name[FAT32_MAX_FILENAME + 1];
+};
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -74,13 +91,31 @@ sys_dup(void)
 }
 
 uint64
+sys_dup3(void)
+{
+  struct proc *p = myproc();
+  struct file *f, *old;
+  int oldfd, newfd, flags;
+
+  if(argfd(0, &oldfd, &f) < 0 || argint(1, &newfd) < 0 || argint(2, &flags) < 0)
+    return -1;
+  if(newfd < 0 || newfd >= NOFILE || newfd == oldfd || flags != 0)
+    return -1;
+  old = p->ofile[newfd];
+  p->ofile[newfd] = filedup(f);
+  if(old)
+    fileclose(old);
+  return newfd;
+}
+
+uint64
 sys_read(void)
 {
   struct file *f;
   int n;
   uint64 p;
 
-  if(argfd(0, 0, &f) < 0 || argint(2, &n) < 0 || argaddr(1, &p) < 0)
+  if(argfd(0, 0, &f) < 0 || argint(2, &n) < 0 || argaddr(1, &p) < 0 || n < 0)
     return -1;
   return fileread(f, p, n);
 }
@@ -157,7 +192,15 @@ sys_fstat_linux(void)
 
   memset(&kst, 0, sizeof(kst));
   elock(f->ep);
+  kst.st_dev = f->ep->dev;
+  kst.st_ino = einumber(f->ep);
+  kst.st_mode = (f->ep->attribute & ATTR_DIRECTORY) ? 0040000 | 0777 : 0100000 | 0666;
+  if(f->ep->attribute & ATTR_READ_ONLY)
+    kst.st_mode &= ~0222;
+  kst.st_nlink = f->ep->valid == -1 ? 0 : 1;
   kst.st_size = f->ep->file_size;
+  kst.st_blksize = 512;
+  kst.st_blocks = eblocks(f->ep);
   eunlock(f->ep);
 
   if(copyout2(addr, (char*) &kst, sizeof(kst)) < 0)
@@ -166,24 +209,27 @@ sys_fstat_linux(void)
 }
 
 static struct dirent*
-create(char *path, short type, int mode)
+createat(struct dirent *base, char *path, short type, int attr, int exclusive)
 {
   struct dirent *ep, *dp;
   char name[FAT32_MAX_FILENAME + 1];
 
-  if((dp = enameparent(path, name)) == NULL)
+  if((dp = enameparentat(base, path, name)) == NULL)
     return NULL;
 
-  if (type == T_DIR) {
-    mode = ATTR_DIRECTORY;
-  } else if (mode & O_RDONLY) {
-    mode = ATTR_READ_ONLY;
-  } else {
-    mode = 0;  
+  if(name[0] == 0 || strncmp(name, ".", 2) == 0 || strncmp(name, "..", 3) == 0) {
+    eput(dp);
+    return NULL;
   }
 
   elock(dp);
-  if ((ep = ealloc(dp, name, mode)) == NULL) {
+  if(exclusive && (ep = dirlookup(dp, name, NULL)) != NULL) {
+    eunlock(dp);
+    eput(ep);
+    eput(dp);
+    return NULL;
+  }
+  if ((ep = ealloc(dp, name, type == T_DIR ? ATTR_DIRECTORY : attr)) == NULL) {
     eunlock(dp);
     eput(dp);
     return NULL;
@@ -204,6 +250,30 @@ create(char *path, short type, int mode)
   return ep;
 }
 
+static struct dirent*
+create(char *path, short type)
+{
+  return createat(NULL, path, type, 0, type == T_DIR);
+}
+
+// 返回借用的目录引用，使用期间由 cwd 或打开文件持有。
+static int
+atbase(int dirfd, char *path, struct dirent **base)
+{
+  struct file *f;
+  *base = NULL;
+  if(path[0] == 0)
+    return -1;
+  if(path[0] == '/' || dirfd == AT_FDCWD)
+    return 0;
+  if(dirfd < 0 || dirfd >= NOFILE || (f = myproc()->ofile[dirfd]) == NULL)
+    return -1;
+  if(f->type != FD_ENTRY || !(f->ep->attribute & ATTR_DIRECTORY))
+    return -1;
+  *base = f->ep;
+  return 0;
+}
+
 uint64
 sys_open(void)
 {
@@ -216,7 +286,7 @@ sys_open(void)
     return -1;
 
   if(omode & O_CREATE){
-    ep = create(path, T_FILE, omode);
+    ep = create(path, T_FILE);
     if(ep == NULL){
       return -1;
     }
@@ -260,31 +330,39 @@ uint64
 sys_openat(void)
 {
   char path[FAT32_MAX_PATH];
-  int fd, omode, dirfd;
+  int fd, flags, dirfd, mode, access;
   struct file *f;
-  struct dirent *ep;
+  struct dirent *ep, *base;
 
-  if(argint(0, &dirfd) < 0 || argstr(1, path, FAT32_MAX_PATH) < 0 || argint(2, &omode) < 0)
+  if(argint(0, &dirfd) < 0 || argstr(1, path, FAT32_MAX_PATH) < 0 ||
+     argint(2, &flags) < 0 || argint(3, &mode) < 0 || atbase(dirfd, path, &base) < 0)
     return -1;
 
-  if(omode & 0x40)
-    omode |= O_CREATE;
-
-  if(omode & O_CREATE){
-    ep = create(path, T_FILE, omode);
-    if(ep == NULL){
+  access = flags & L_O_ACCMODE;
+  if(flags & U_O_DIRECTORY)
+    flags = (flags & ~U_O_DIRECTORY) | L_O_DIRECTORY;
+  if(access == L_O_ACCMODE ||
+     (flags & ~(L_O_ACCMODE | L_O_CREAT | L_O_EXCL | L_O_TRUNC | L_O_DIRECTORY)))
+    return -1;
+  if((flags & L_O_TRUNC) && access == O_RDONLY)
+    return -1;
+  if(flags & L_O_CREAT){
+    if(flags & L_O_DIRECTORY)
       return -1;
-    }
+    ep = createat(base, path, T_FILE, 0, flags & L_O_EXCL);
+    if(ep == NULL)
+      return -1;
   } else {
-    if((ep = ename(path)) == NULL){
+    if((ep = enameat(base, path)) == NULL)
       return -1;
-    }
     elock(ep);
-    if((ep->attribute & ATTR_DIRECTORY) && omode != O_RDONLY){
-      eunlock(ep);
-      eput(ep);
-      return -1;
-    }
+  }
+  if(((ep->attribute & ATTR_DIRECTORY) && access != O_RDONLY) ||
+     ((flags & L_O_DIRECTORY) && !(ep->attribute & ATTR_DIRECTORY)) ||
+     ((ep->attribute & ATTR_READ_ONLY) && access != O_RDONLY)) {
+    eunlock(ep);
+    eput(ep);
+    return -1;
   }
 
   if((f = filealloc()) == NULL || (fd = fdalloc(f)) < 0){
@@ -296,15 +374,15 @@ sys_openat(void)
     return -1;
   }
 
-  if(!(ep->attribute & ATTR_DIRECTORY) && (omode & O_TRUNC)){
+  if(!(ep->attribute & ATTR_DIRECTORY) && (flags & L_O_TRUNC)){
     etrunc(ep);
   }
 
   f->type = FD_ENTRY;
-  f->off = (omode & O_APPEND) ? ep->file_size : 0;
+  f->off = 0;
   f->ep = ep;
-  f->readable = !(omode & O_WRONLY);
-  f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
+  f->readable = access != O_WRONLY;
+  f->writable = access != O_RDONLY;
 
   eunlock(ep);
   return fd;
@@ -316,9 +394,27 @@ sys_mkdir(void)
   char path[FAT32_MAX_PATH];
   struct dirent *ep;
 
-  if(argstr(0, path, FAT32_MAX_PATH) < 0 || (ep = create(path, T_DIR, 0)) == 0){
+  if(argstr(0, path, FAT32_MAX_PATH) < 0 || (ep = create(path, T_DIR)) == 0){
     return -1;
   }
+  eunlock(ep);
+  eput(ep);
+  return 0;
+}
+
+uint64
+sys_mkdirat(void)
+{
+  char path[FAT32_MAX_PATH];
+  int dirfd, mode;
+  struct dirent *base, *ep;
+
+  if(argint(0, &dirfd) < 0 || argstr(1, path, sizeof(path)) < 0 ||
+     argint(2, &mode) < 0 || atbase(dirfd, path, &base) < 0)
+    return -1;
+  ep = createat(base, path, T_DIR, 0, 1);
+  if(ep == NULL)
+    return -1;
   eunlock(ep);
   eput(ep);
   return 0;
@@ -379,6 +475,38 @@ sys_pipe(void)
   return 0;
 }
 
+uint64
+sys_pipe2(void)
+{
+  int flags;
+  if(argint(1, &flags) < 0 || flags != 0)
+    return -1;
+  return sys_pipe();
+}
+
+uint64
+sys_mount(void)
+{
+  char source[FAT32_MAX_PATH], target[FAT32_MAX_PATH], type[16];
+  uint64 flags, data;
+  if(argstr(0, source, sizeof(source)) <= 0 || argstr(1, target, sizeof(target)) <= 0 ||
+     argstr(2, type, sizeof(type)) <= 0 || argaddr(3, &flags) < 0 || argaddr(4, &data) < 0)
+    return -1;
+  if(strncmp(type, "vfat", sizeof(type)) != 0 || flags != 0 || data != 0)
+    return -1;
+  return emount(source, target);
+}
+
+uint64
+sys_umount2(void)
+{
+  char target[FAT32_MAX_PATH];
+  int flags;
+  if(argstr(0, target, sizeof(target)) <= 0 || argint(1, &flags) < 0 || flags != 0)
+    return -1;
+  return eumount(target);
+}
+
 // To open console device.
 uint64
 sys_dev(void)
@@ -424,6 +552,60 @@ sys_readdir(void)
   if(argfd(0, 0, &f) < 0 || argaddr(1, &p) < 0)
     return -1;
   return dirnext(f, p);
+}
+
+uint64
+sys_getdents64(void)
+{
+  struct file *f;
+  uint64 addr;
+  int len, total = 0, count, ret;
+  struct dirent de;
+  struct linux_dirent64 record;
+
+  if(argfd(0, NULL, &f) < 0 || argaddr(1, &addr) < 0 || argint(2, &len) < 0 || len <= 0)
+    return -1;
+  if(f->type != FD_ENTRY || !f->readable || !(f->ep->attribute & ATTR_DIRECTORY))
+    return -1;
+
+  elock(f->ep);
+  for(;;) {
+    memset(&de, 0, sizeof(de));
+    ret = enext(f->ep, &de, f->off, &count);
+    if(ret < 0)
+      break;
+    if(ret == 0) {
+      f->off += count * 32;
+      continue;
+    }
+    memset(&record, 0, sizeof(record));
+    record.d_reclen = (__builtin_offsetof(struct linux_dirent64, d_name) +
+                      strlen(de.filename) + 1 + 7) & ~7;
+    if(record.d_reclen > len - total) {
+      if(total == 0)
+        total = -1;
+      break;
+    }
+    de.parent = f->ep;
+    de.off = f->off;
+    record.d_ino = einumber(&de);
+    if(strncmp(de.filename, ".", 2) == 0)
+      record.d_ino = einumber(f->ep);
+    else if(strncmp(de.filename, "..", 3) == 0)
+      record.d_ino = einumber(f->ep->parent ? f->ep->parent : f->ep);
+    record.d_off = f->off + count * 32;
+    record.d_type = (de.attribute & ATTR_DIRECTORY) ? 4 : 8;
+    safestrcpy(record.d_name, de.filename, sizeof(record.d_name));
+    if(copyout2(addr + total, (char *)&record, record.d_reclen) < 0) {
+      if(total == 0)
+        total = -1;
+      break;
+    }
+    total += record.d_reclen;
+    f->off = record.d_off;
+  }
+  eunlock(f->ep);
+  return total;
 }
 
 // get absolute cwd string
@@ -472,9 +654,51 @@ isdirempty(struct dirent *dp)
   struct dirent ep;
   int count;
   int ret;
+  uint off = 2 * 32;
   ep.valid = 0;
-  ret = enext(dp, &ep, 2 * 32, &count);   // skip the "." and ".."
+  while((ret = enext(dp, &ep, off, &count)) == 0)
+    off += count * 32;
   return ret == -1;
+}
+
+uint64
+sys_unlinkat(void)
+{
+  char path[FAT32_MAX_PATH];
+  int dirfd, flags;
+  struct dirent *base, *dp, *ep;
+  char name[FAT32_MAX_FILENAME + 1];
+
+  if(argint(0, &dirfd) < 0 || argstr(1, path, sizeof(path)) < 0 ||
+     argint(2, &flags) < 0 || (flags & ~AT_REMOVEDIR) || atbase(dirfd, path, &base) < 0)
+    return -1;
+  dp = enameparentat(base, path, name);
+  if(dp == NULL)
+    return -1;
+  if(strncmp(name, ".", 2) == 0 || strncmp(name, "..", 3) == 0) {
+    eput(dp);
+    return -1;
+  }
+  elock(dp);
+  ep = dirlookup(dp, name, NULL);
+  eunlock(dp);
+  eput(dp);
+  if(ep == NULL)
+    return -1;
+  elock(ep);
+  int isdir = (ep->attribute & ATTR_DIRECTORY) != 0;
+  if(ep->parent == NULL || emounted(ep) || isdir != ((flags & AT_REMOVEDIR) != 0) ||
+     (isdir && !isdirempty(ep)) || (!isdir && path[strlen(path) - 1] == '/')) {
+    eunlock(ep);
+    eput(ep);
+    return -1;
+  }
+  elock(ep->parent);
+  eremove(ep);
+  eunlock(ep->parent);
+  eunlock(ep);
+  eput(ep);
+  return 0;
 }
 
 uint64
@@ -498,7 +722,8 @@ sys_remove(void)
     return -1;
   }
   elock(ep);
-  if((ep->attribute & ATTR_DIRECTORY) && !isdirempty(ep)){
+  if(ep->parent == NULL || emounted(ep) ||
+     ((ep->attribute & ATTR_DIRECTORY) && !isdirempty(ep))){
       eunlock(ep);
       eput(ep);
       return -1;
@@ -538,11 +763,13 @@ sys_rename(void)
   uint off;
   elock(src);     // must hold child's lock before acquiring parent's, because we do so in other similar cases
   srclock = 1;
+  if(emounted(src) || src->origin || pdst->origin)
+    goto fail;
   elock(pdst);
   dst = dirlookup(pdst, name, &off);
   if (dst != NULL) {
     eunlock(pdst);
-    if (src == dst) {
+    if (src == dst || emounted(dst)) {
       goto fail;
     } else if (src->attribute & dst->attribute & ATTR_DIRECTORY) {
       elock(dst);

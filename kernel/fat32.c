@@ -68,6 +68,20 @@ static struct entry_cache {
 } ecache;
 
 static struct dirent root;
+static struct sleeplock mountlock;
+static struct dirent mountroot;
+static struct dirent *mountpoint;
+
+static void copy_entry_data(struct dirent *dst, struct dirent *src)
+{
+    dst->attribute = src->attribute;
+    dst->first_clus = src->first_clus;
+    dst->file_size = src->file_size;
+    dst->cur_clus = src->cur_clus;
+    dst->clus_cnt = src->clus_cnt;
+    dst->dirty = src->dirty;
+    dst->valid = src->valid;
+}
 
 /**
  * Read the Boot Parameter Block.
@@ -110,6 +124,8 @@ int fat32_init()
     if (BSIZE != fat.bpb.byts_per_sec) 
         panic("byts_per_sec != BSIZE");
     initlock(&ecache.lock, "ecache");
+    initsleeplock(&mountlock, "mount");
+    initsleeplock(&mountroot.lock, "mounted root");
     memset(&root, 0, sizeof(root));
     initsleeplock(&root.lock, "entry");
     root.attribute = (ATTR_DIRECTORY | ATTR_SYSTEM);
@@ -123,6 +139,7 @@ int fat32_init()
         de->ref = 0;
         de->dirty = 0;
         de->parent = 0;
+        de->origin = NULL;
         de->next = root.next;
         de->prev = &root;
         initsleeplock(&de->lock, "entry");
@@ -394,12 +411,30 @@ static struct dirent *eget(struct dirent *parent, char *name)
             ep->off = 0;
             ep->valid = 0;
             ep->dirty = 0;
+            ep->origin = NULL;
             release(&ecache.lock);
             return ep;
         }
     }
     panic("eget: insufficient ecache");
     return 0;
+}
+
+// 挂载路径保留自身的父目录，同时持有原始目录项的引用。
+static struct dirent *mount_entry(struct dirent *parent, struct dirent *origin)
+{
+    struct dirent *ep = eget(parent, origin->filename);
+    if (ep->valid == 1) {
+        eput(origin);
+        return ep;
+    }
+    ep->origin = origin;
+    ep->parent = edup(parent);
+    ep->off = origin->off;
+    safestrcpy(ep->filename, origin->filename, sizeof(ep->filename));
+    ep->dev = origin->dev;
+    copy_entry_data(ep, origin);
+    return ep;
 }
 
 // trim ' ' in the head and tail, '.' in head, and test legality
@@ -549,6 +584,11 @@ void emake(struct dirent *dp, struct dirent *ep, uint off)
  */
 struct dirent *ealloc(struct dirent *dp, char *name, int attr)
 {
+    if (dp->origin) {
+        struct dirent *origin = ealloc(dp->origin, name, attr);
+        copy_entry_data(dp, dp->origin);
+        return origin ? mount_entry(dp, origin) : NULL;
+    }
     if (!(dp->attribute & ATTR_DIRECTORY)) {
         panic("ealloc not dir");
     }
@@ -646,6 +686,8 @@ void etrunc(struct dirent *entry)
     }
     entry->file_size = 0;
     entry->first_clus = 0;
+    entry->cur_clus = 0;
+    entry->clus_cnt = 0;
     entry->dirty = 1;
 }
 
@@ -653,20 +695,45 @@ void elock(struct dirent *entry)
 {
     if (entry == 0 || entry->ref < 1)
         panic("elock");
-    acquiresleep(&entry->lock);
+    if (entry->origin) {
+        acquiresleep(&entry->origin->lock);
+        copy_entry_data(entry, entry->origin);
+    } else {
+        acquiresleep(&entry->lock);
+    }
 }
 
 void eunlock(struct dirent *entry)
 {
-    if (entry == 0 || !holdingsleep(&entry->lock) || entry->ref < 1)
+    if (entry == 0 || entry->ref < 1)
         panic("eunlock");
-    releasesleep(&entry->lock);
+    struct dirent *origin = entry->origin ? entry->origin : entry;
+    if (!holdingsleep(&origin->lock))
+        panic("eunlock");
+    if (entry->origin)
+        copy_entry_data(origin, entry);
+    releasesleep(&origin->lock);
 }
 
 void eput(struct dirent *entry)
 {
     acquire(&ecache.lock);
-    if (entry != &root && entry->valid != 0 && entry->ref == 1) {
+    if (entry->origin && entry != &mountroot) {
+        struct dirent *origin = NULL, *parent = NULL;
+        if (--entry->ref == 0) {
+            origin = entry->origin;
+            parent = entry->parent;
+            entry->origin = NULL;
+            entry->valid = 0;
+        }
+        release(&ecache.lock);
+        if (origin) {
+            eput(origin);
+            eput(parent);
+        }
+        return;
+    }
+    if (entry != &root && entry != &mountroot && entry->valid != 0 && entry->ref == 1) {
         // ref == 1 means no other process can have entry locked,
         // so this acquiresleep() won't block (or deadlock).
         acquiresleep(&entry->lock);
@@ -833,6 +900,11 @@ struct dirent *dirlookup(struct dirent *dp, char *filename, uint *poff)
     if (dp->valid != 1) {
         return NULL;
     }
+    if (dp->origin) {
+        struct dirent *origin = dirlookup(dp->origin, filename, poff);
+        copy_entry_data(dp, dp->origin);
+        return origin ? mount_entry(dp, origin) : NULL;
+    }
     struct dirent *ep = eget(dp, filename);
     if (ep->valid == 1) { return ep; }                               // ecache hits
 
@@ -842,7 +914,7 @@ struct dirent *dirlookup(struct dirent *dp, char *filename, uint *poff)
     int type;
     uint off = 0;
     reloc_clus(dp, 0, 0);
-    while ((type = enext(dp, ep, off, &count) != -1)) {
+    while ((type = enext(dp, ep, off, &count)) != -1) {
         if (type == 0) {
             if (poff && count >= entcnt) {
                 *poff = off;
@@ -886,13 +958,13 @@ static char *skipelem(char *path, char *name)
 }
 
 // FAT32 version of namex in xv6's original file system.
-static struct dirent *lookup_path(char *path, int parent, char *name)
+static struct dirent *lookup_path(struct dirent *base, char *path, int parent, char *name)
 {
     struct dirent *entry, *next;
     if (*path == '/') {
         entry = edup(&root);
     } else if (*path != '\0') {
-        entry = edup(myproc()->cwd);
+        entry = edup(base ? base : myproc()->cwd);
     } else {
         return NULL;
     }
@@ -914,6 +986,10 @@ static struct dirent *lookup_path(char *path, int parent, char *name)
         }
         eunlock(entry);
         eput(entry);
+        if (next == mountpoint) {
+            eput(next);
+            next = edup(&mountroot);
+        }
         entry = next;
     }
     if (parent) {
@@ -925,11 +1001,131 @@ static struct dirent *lookup_path(char *path, int parent, char *name)
 
 struct dirent *ename(char *path)
 {
-    char name[FAT32_MAX_FILENAME + 1];
-    return lookup_path(path, 0, name);
+    return enameat(NULL, path);
 }
 
 struct dirent *enameparent(char *path, char *name)
 {
-    return lookup_path(path, 1, name);
+    return enameparentat(NULL, path, name);
+}
+
+struct dirent *enameat(struct dirent *base, char *path)
+{
+    char name[FAT32_MAX_FILENAME + 1];
+    acquiresleep(&mountlock);
+    struct dirent *entry = lookup_path(base, path, 0, name);
+    releasesleep(&mountlock);
+    return entry;
+}
+
+struct dirent *enameparentat(struct dirent *base, char *path, char *name)
+{
+    acquiresleep(&mountlock);
+    struct dirent *entry = lookup_path(base, path, 1, name);
+    releasesleep(&mountlock);
+    return entry;
+}
+
+int emounted(struct dirent *entry)
+{
+    return entry == &mountroot || entry == mountpoint ||
+           (entry->origin && entry->origin == mountpoint);
+}
+
+// 当前驱动接入一份裸 FAT32 卷，设备路径指向整块设备。
+int emount(char *source, char *target)
+{
+#ifdef QEMU
+    if (strncmp(source, "/dev/vda", 9) != 0)
+        return -1;
+#else
+    if (strncmp(source, "/dev/mmcblk0", sizeof("/dev/mmcblk0")) != 0)
+        return -1;
+#endif
+    char name[FAT32_MAX_FILENAME + 1];
+    acquiresleep(&mountlock);
+    if (mountpoint != NULL) {
+        releasesleep(&mountlock);
+        return -1;
+    }
+    struct dirent *point = lookup_path(NULL, target, 0, name);
+    if (point == NULL) {
+        releasesleep(&mountlock);
+        return -1;
+    }
+    elock(point);
+    if (point == &root || point->valid != 1 || !(point->attribute & ATTR_DIRECTORY)) {
+        eunlock(point);
+        eput(point);
+        releasesleep(&mountlock);
+        return -1;
+    }
+    safestrcpy(mountroot.filename, point->filename, sizeof(mountroot.filename));
+    mountroot.attribute = root.attribute;
+    mountroot.dev = root.dev;
+    mountroot.first_clus = mountroot.cur_clus = root.first_clus;
+    mountroot.clus_cnt = 0;
+    mountroot.file_size = 0;
+    mountroot.dirty = 0;
+    mountroot.valid = 1;
+    mountroot.ref = 1;
+    mountroot.origin = edup(&root);
+    mountroot.parent = edup(point->parent);
+    mountpoint = point;
+    eunlock(point);
+    releasesleep(&mountlock);
+    return 0;
+}
+
+int eumount(char *target)
+{
+    char name[FAT32_MAX_FILENAME + 1];
+    acquiresleep(&mountlock);
+    struct dirent *entry = lookup_path(NULL, target, 0, name);
+    if (entry != &mountroot || mountpoint == NULL) {
+        if (entry)
+            eput(entry);
+        releasesleep(&mountlock);
+        return -1;
+    }
+    acquire(&ecache.lock);
+    // 挂载记录和本次查找各持有一个引用；子目录及打开文件会增加引用。
+    if (mountroot.ref != 2) {
+        release(&ecache.lock);
+        eput(entry);
+        releasesleep(&mountlock);
+        return -1;
+    }
+    release(&ecache.lock);
+    struct dirent *point = mountpoint;
+    elock(point);
+    mountpoint = NULL;
+    eunlock(point);
+    eput(entry);
+    eput(&mountroot);
+    eput(mountroot.parent);
+    mountroot.parent = NULL;
+    eput(mountroot.origin);
+    mountroot.origin = NULL;
+    mountroot.valid = 0;
+    eput(point);
+    releasesleep(&mountlock);
+    return 0;
+}
+
+uint64 einumber(struct dirent *entry)
+{
+    if (entry->parent == NULL || entry == &mountroot)
+        return 1;
+    return ((uint64)entry->parent->first_clus << 32) | (entry->off / 32 + 2);
+}
+
+uint64 eblocks(struct dirent *entry)
+{
+    uint64 count = 0;
+    for (uint32 clus = entry->first_clus; clus >= 2 && clus < FAT32_EOC; clus = read_fat(clus)) {
+        if (++count > fat.data_clus_cnt)
+            panic("invalid FAT chain");
+    }
+    return count * fat.byts_per_clus / 512;
 }

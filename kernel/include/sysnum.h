@@ -24,8 +24,8 @@
 #define SYS_mkdir       20
 #define SYS_close       57
 #define SYS_test_proc   22
-#define SYS_dev         23
-#define SYS_readdir     24
+#define SYS_dev         29
+#define SYS_readdir     30
 #define SYS_getcwd      17
 #define SYS_rename      26
 #define SYS_shutdown    10001
@@ -47,5 +47,17 @@
 #define SYS_brk          214
 #define SYS_munmap       215
 #define SYS_mmap         222
+
+// Part7 使用的 Linux RISC-V 调用号码。
+#define SYS_dup_linux    23
+#define SYS_dup3         24
+#define SYS_mkdirat      34
+#define SYS_unlinkat     35
+#define SYS_umount2      39
+#define SYS_mount        40
+#define SYS_chdir_linux  49
+#define SYS_pipe2        59
+#define SYS_getdents64   61
+#define SYS_read_linux   63
 
 #endif

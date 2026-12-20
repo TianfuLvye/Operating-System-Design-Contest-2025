@@ -45,6 +45,7 @@ struct dirent {
     int     ref;
     uint32  off;            // offset in the parent dir entry, for writing convenience
     struct dirent *parent;  // because FAT32 doesn't have such thing like inum, use this for cache trick
+    struct dirent *origin;  // 挂载路径对应的原始目录项，共享文件数据和锁。
     struct dirent *next;
     struct dirent *prev;
     struct sleeplock    lock;
@@ -66,6 +67,13 @@ void            eunlock(struct dirent *entry);
 int             enext(struct dirent *dp, struct dirent *ep, uint off, int *count);
 struct dirent*  ename(char *path);
 struct dirent*  enameparent(char *path, char *name);
+struct dirent*  enameat(struct dirent *base, char *path);
+struct dirent*  enameparentat(struct dirent *base, char *path, char *name);
+uint64          einumber(struct dirent *entry);
+uint64          eblocks(struct dirent *entry);
+int             emount(char *source, char *target);
+int             eumount(char *target);
+int             emounted(struct dirent *entry);
 int             eread(struct dirent *entry, int user_dst, uint64 dst, uint off, uint n);
 int             ewrite(struct dirent *entry, int user_src, uint64 src, uint off, uint n);
 

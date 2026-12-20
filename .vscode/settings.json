@@ -1,0 +1,4 @@
+{
+    "cmake.sourceDirectory": "/Users/tianfulvye/Documents/大学学习/操作系统/xv6-k210/testsuits-for-oskernel/riscv-syscalls-testing/user",
+    "cmake.autoDetectSourceDirectory": false
+}
